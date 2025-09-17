@@ -10,29 +10,23 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { useMemoizedFn, useUnmount } from "ahooks";
 
-import { Button } from "./Button";
-import { AvatarConfig } from "./AvatarConfig";
 import { AvatarVideo } from "./AvatarSession/AvatarVideo";
 import { useStreamingAvatarSession } from "./logic/useStreamingAvatarSession";
-import { AvatarControls } from "./AvatarSession/AvatarControls";
 import { useVoiceChat } from "./logic/useVoiceChat";
 import { StreamingAvatarProvider, StreamingAvatarSessionState } from "./logic";
 import { LoadingIcon } from "./Icons";
-import { MessageHistory } from "./AvatarSession/MessageHistory";
-
-import { AVATARS } from "@/app/lib/constants";
 
 const DEFAULT_CONFIG: StartAvatarRequest = {
-  quality: AvatarQuality.Low,
-  avatarName: AVATARS[0].avatar_id,
-  knowledgeId: undefined,
+  quality: AvatarQuality.High,
+  avatarName: "Judy_Lawyer_Sitting2_public",
+  knowledgeId: "bfca337642ba4468a592b3b1eda1487c",
   voice: {
     rate: 1.5,
     emotion: VoiceEmotion.EXCITED,
     model: ElevenLabsModel.eleven_flash_v2_5,
   },
   language: "en",
-  voiceChatTransport: VoiceChatTransport.WEBSOCKET,
+  voiceChatTransport: VoiceChatTransport.LIVEKIT,
   sttSettings: {
     provider: STTProvider.DEEPGRAM,
   },
@@ -43,7 +37,9 @@ function InteractiveAvatar() {
     useStreamingAvatarSession();
   const { startVoiceChat } = useVoiceChat();
 
-  const [config, setConfig] = useState<StartAvatarRequest>(DEFAULT_CONFIG);
+  const [config] = useState<StartAvatarRequest>(DEFAULT_CONFIG);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
 
   const mediaStream = useRef<HTMLVideoElement>(null);
 
@@ -63,9 +59,24 @@ function InteractiveAvatar() {
     }
   }
 
-  const startSessionV2 = useMemoizedFn(async (isVoiceChat: boolean) => {
+  const startSessionV2 = useMemoizedFn(async () => {
     try {
+      setIsStarting(true);
+      console.log("Starting avatar session...");
+      
+      // Suppress LiveKit DataChannel errors that don't affect functionality
+      const originalConsoleError = console.error;
+      console.error = (...args) => {
+        const message = args[0]?.toString() || '';
+        if (message.includes('DataChannel error') || message.includes('lossy')) {
+          // Suppress these harmless LiveKit errors
+          return;
+        }
+        originalConsoleError.apply(console, args);
+      };
+      
       const newToken = await fetchAccessToken();
+      console.log("Got access token, initializing avatar...");
       const avatar = initAvatar(newToken);
 
       avatar.on(StreamingEvents.AVATAR_START_TALKING, (e) => {
@@ -99,14 +110,31 @@ function InteractiveAvatar() {
         console.log(">>>>> Avatar end message:", event);
       });
 
+      console.log("Starting avatar with config:", config);
       await startAvatar(config);
+      console.log("Avatar started, starting voice chat...");
+      await startVoiceChat(); // Always start with voice chat
+      console.log("Voice chat started, transitioning to fullscreen...");
 
-      if (isVoiceChat) {
-        await startVoiceChat();
-      }
+      // Transition to fullscreen after starting
+      setIsFullscreen(true);
+      setIsStarting(false);
+      
+      // Restore original console.error after a delay
+      setTimeout(() => {
+        console.error = originalConsoleError;
+      }, 5000);
     } catch (error) {
       console.error("Error starting avatar session:", error);
+      setIsStarting(false);
+      // Restore original console.error on error
+      console.error = originalConsoleError;
     }
+  });
+
+  const handleClose = useMemoizedFn(() => {
+    stopAvatar();
+    setIsFullscreen(false);
   });
 
   useUnmount(() => {
@@ -117,41 +145,83 @@ function InteractiveAvatar() {
     if (stream && mediaStream.current) {
       mediaStream.current.srcObject = stream;
       mediaStream.current.onloadedmetadata = () => {
-        mediaStream.current!.play();
+        mediaStream.current!.play().catch(console.error);
+      };
+      mediaStream.current.onerror = (e) => {
+        console.error("Video error:", e);
       };
     }
-  }, [mediaStream, stream]);
+  }, [stream, mediaStream.current]);
 
-  return (
-    <div className="w-full flex flex-col gap-4">
-      <div className="flex flex-col rounded-xl bg-zinc-900 overflow-hidden">
-        <div className="relative w-full aspect-video overflow-hidden flex flex-col items-center justify-center">
-          {sessionState !== StreamingAvatarSessionState.INACTIVE ? (
-            <AvatarVideo ref={mediaStream} />
-          ) : (
-            <AvatarConfig config={config} onConfigChange={setConfig} />
-          )}
-        </div>
-        <div className="flex flex-col gap-3 items-center justify-center p-4 border-t border-zinc-700 w-full">
-          {sessionState === StreamingAvatarSessionState.CONNECTED ? (
-            <AvatarControls />
-          ) : sessionState === StreamingAvatarSessionState.INACTIVE ? (
-            <div className="flex flex-row gap-4">
-              <Button onClick={() => startSessionV2(true)}>
-                Start Voice Chat
-              </Button>
-              <Button onClick={() => startSessionV2(false)}>
-                Start Text Chat
-              </Button>
-            </div>
-          ) : (
+  // Additional effect to handle case where stream is available but video ref isn't ready yet
+  useEffect(() => {
+    if (stream && !mediaStream.current) {
+      const timer = setTimeout(() => {
+        if (stream && mediaStream.current) {
+          mediaStream.current.srcObject = stream;
+          mediaStream.current.onloadedmetadata = () => {
+            mediaStream.current!.play().catch(console.error);
+          };
+        }
+      }, 100);
+      return () => clearTimeout(timer);
+    }
+  }, [stream, isFullscreen]);
+
+  // Start state - only show start button or loading
+  if (!isFullscreen) {
+    return (
+      <div className="w-full h-screen flex items-center justify-center bg-black">
+        {isStarting ? (
+          <div className="flex flex-col items-center gap-4">
             <LoadingIcon />
-          )}
-        </div>
+            <div className="text-white text-xl">Starting Avatar...</div>
+          </div>
+        ) : (
+          <button
+            onClick={startSessionV2}
+            className="cursor-pointer hover:opacity-80 transition-opacity"
+          >
+            <img 
+              src="/start_button.svg" 
+              alt="Start Avatar" 
+              className="w-auto h-auto max-w-xs"
+            />
+          </button>
+        )}
       </div>
-      {sessionState === StreamingAvatarSessionState.CONNECTED && (
-        <MessageHistory />
-      )}
+    );
+  }
+
+  // Chat state - fullscreen avatar with only close button
+  return (
+    <div className="w-full h-screen bg-black relative overflow-hidden">
+      {/* Close Button - Bottom Right */}
+      <button
+        onClick={handleClose}
+        className="absolute bottom-4 right-4 z-10 cursor-pointer hover:opacity-80 transition-opacity"
+      >
+        <img 
+          src="/close_button.png" 
+          alt="Close Avatar" 
+          style={{ width: '250px', height: '104px' }}
+          className="object-contain"
+        />
+      </button>
+
+      {/* Avatar Video - Fullscreen */}
+      <div className="w-full h-full flex items-center justify-center">
+        {sessionState === StreamingAvatarSessionState.CONNECTED ? (
+          <AvatarVideo ref={mediaStream} />
+        ) : sessionState === StreamingAvatarSessionState.INACTIVE ? (
+          <div className="text-white text-xl">Avatar Disconnected</div>
+        ) : (
+          <div className="text-white text-xl flex items-center gap-2">
+            <LoadingIcon />
+            <span>Connecting...</span>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
